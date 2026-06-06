@@ -1,0 +1,252 @@
+# -------------------------------------------------------
+# Simulación de Thrashing, Working Set y PFF
+# Sistemas Operativos - Grupo 6
+# -------------------------------------------------------
+
+
+import random
+import numpy as np
+import matplotlib.pyplot as plt
+from collections import deque
+
+
+# Semilla fija para que los resultados sean reproducibles
+random.seed(42)
+np.random.seed(42)
+
+
+# -------------------------------------------------------
+# Parámetros del sistema simulado
+# -------------------------------------------------------
+TOTAL_MARCOS    = 16    # marcos de página disponibles en RAM
+NUM_PROCESOS    = 4     # procesos activos simultáneos
+NUM_PAGINAS     = 10    # páginas distintas por proceso
+NUM_REFERENCIAS = 100   # longitud de cada cadena de referencias
+DELTA           = 5     # ventana del Working Set
+UMBRAL_SUP      = 0.50  # PFF: umbral superior (asignar más marcos)
+UMBRAL_INF      = 0.10  # PFF: umbral inferior (liberar marcos)
+
+
+# -------------------------------------------------------
+# Generador de referencias con localidad temporal
+# Simula que los procesos tienden a usar las mismas páginas
+# durante un período y luego saltan a otra zona
+# -------------------------------------------------------
+def generar_referencias(num_paginas, num_referencias, localidad=3):
+    refs = []
+    pagina_actual = random.randint(0, num_paginas - 1)
+    for _ in range(num_referencias):
+        if random.random() < 0.70:
+            # 70% del tiempo se queda cerca de la página actual
+            pagina = max(0, min(num_paginas - 1,
+                               pagina_actual + random.randint(-localidad, localidad)))
+        else:
+            # 30% del tiempo salta a otra zona (cambio de fase)
+            pagina = random.randint(0, num_paginas - 1)
+            pagina_actual = pagina
+        refs.append(pagina)
+    return refs
+
+
+# Generamos las cadenas de referencia para los 4 procesos
+referencias = {f'P{i+1}': generar_referencias(NUM_PAGINAS, NUM_REFERENCIAS)
+               for i in range(NUM_PROCESOS)}
+
+
+# -------------------------------------------------------
+# Algoritmo LRU base
+# Retorna el número total de fallos de página
+# -------------------------------------------------------
+def simular_lru(referencias_lista, num_marcos):
+    memoria = []
+    fallos  = 0
+    for pagina in referencias_lista:
+        if pagina not in memoria:
+            fallos += 1
+            if len(memoria) >= num_marcos:
+                memoria.pop(0)  # saca la página menos usada recientemente
+            memoria.append(pagina)
+        else:
+            # actualiza posición para reflejar uso reciente
+            memoria.remove(pagina)
+            memoria.append(pagina)
+    return fallos
+
+
+# -------------------------------------------------------
+# Escenario 1: Sin control (Thrashing)
+# Asignamos solo 2 marcos por proceso, lo que es insuficiente
+# -------------------------------------------------------
+marcos_thrashing = 2
+resultados_sin_control = {}
+for proc, refs in referencias.items():
+    fallos = simular_lru(refs, marcos_thrashing)
+    resultados_sin_control[proc] = fallos
+
+
+# -------------------------------------------------------
+# Escenario 2: Working Set
+# El SO calcula el WS de cada proceso y suspende procesos
+# si la demanda total supera los marcos disponibles
+# -------------------------------------------------------
+def calcular_ws(refs, t, delta):
+    inicio = max(0, t - delta)
+    return set(refs[inicio:t])
+
+
+def simular_working_set(refs_dict, total_marcos, delta):
+    n     = max(len(r) for r in refs_dict.values())
+    procs = list(refs_dict.keys())
+    activos     = set(procs)
+    suspendidos = set()
+    fallos      = {p: 0 for p in procs}
+    memorias    = {p: [] for p in procs}
+
+
+    for t in range(1, n + 1):
+        # Calcula el WS actual de cada proceso activo
+        ws = {p: calcular_ws(refs_dict[p], t, delta)
+              for p in activos if t <= len(refs_dict[p])}
+        demanda = sum(len(w) for w in ws.values())
+
+
+        # Si la demanda supera los marcos suspende el proceso con WS más grande
+        if demanda > total_marcos and len(activos) > 1:
+            a_suspender = max(ws, key=lambda p: len(ws[p]))
+            activos.discard(a_suspender)
+            suspendidos.add(a_suspender)
+
+
+        # Intenta reactivar procesos suspendidos si hay margen
+        for proc in list(suspendidos):
+            ws_p = calcular_ws(refs_dict[proc], min(t, len(refs_dict[proc])), delta)
+            if demanda + len(ws_p) <= total_marcos:
+                activos.add(proc)
+                suspendidos.discard(proc)
+                demanda += len(ws_p)
+
+
+        # Simula el acceso de página para los procesos activos
+        for proc in activos:
+            if t <= len(refs_dict[proc]):
+                pagina  = refs_dict[proc][t - 1]
+                asignado = max(1, len(ws.get(proc, [])))
+                mem      = memorias[proc]
+                if pagina not in mem:
+                    fallos[proc] += 1
+                    if len(mem) >= asignado:
+                        mem.pop(0)
+                    mem.append(pagina)
+                else:
+                    mem.remove(pagina)
+                    mem.append(pagina)
+    return fallos
+
+
+resultados_ws = simular_working_set(referencias, TOTAL_MARCOS, DELTA)
+
+
+# -------------------------------------------------------
+# Escenario 3: Page Fault Frequency (PFF)
+# El SO ajusta marcos por proceso según la tasa de fallos
+# observada en una ventana de tiempo reciente
+# -------------------------------------------------------
+def simular_pff(refs_dict, total_marcos, umbral_sup, umbral_inf):
+    procs    = list(refs_dict.keys())
+    n        = max(len(r) for r in refs_dict.values())
+    marcos   = {p: total_marcos // len(procs) for p in procs}
+    memorias = {p: [] for p in procs}
+    fallos   = {p: 0 for p in procs}
+    ventana  = 10
+    historial = {p: deque(maxlen=ventana) for p in procs}
+
+
+    for t in range(n):
+        for proc in procs:
+            refs = refs_dict[proc]
+            if t >= len(refs):
+                continue
+            pagina = refs[t]
+            mem    = memorias[proc]
+            if pagina not in mem:
+                fallos[proc] += 1
+                historial[proc].append(1)
+                if len(mem) >= marcos[proc]:
+                    mem.pop(0)
+                mem.append(pagina)
+            else:
+                historial[proc].append(0)
+                mem.remove(pagina)
+                mem.append(pagina)
+
+
+        # Cada 'ventana' pasos ajusta la asignación de marcos
+        if t > 0 and t % ventana == 0:
+            libres = total_marcos - sum(marcos.values())
+            for proc in procs:
+                if not historial[proc]:
+                    continue
+                tasa = sum(historial[proc]) / len(historial[proc])
+                if tasa > umbral_sup and libres > 0:
+                    marcos[proc] += 1
+                    libres -= 1
+                elif tasa < umbral_inf and marcos[proc] > 1:
+                    marcos[proc] -= 1
+                    libres += 1
+    return fallos
+
+
+resultados_pff = simular_pff(referencias, TOTAL_MARCOS, UMBRAL_SUP, UMBRAL_INF)
+
+
+# -------------------------------------------------------
+# Tabla resumen en consola
+# -------------------------------------------------------
+procs = list(referencias.keys())
+print(f"{'Proceso':<10} {'Sin control':>12} {'Working Set':>13} {'PFF':>8}")
+print('-' * 46)
+for proc in procs:
+    f_sin = resultados_sin_control[proc]
+    f_ws  = resultados_ws[proc]
+    f_pff = resultados_pff[proc]
+    print(f"{proc:<10} {f_sin:>12} {f_ws:>13} {f_pff:>8}")
+total_sin = sum(resultados_sin_control.values())
+total_ws  = sum(resultados_ws.values())
+total_pff = sum(resultados_pff.values())
+print('-' * 46)
+print(f"{'TOTAL':<10} {total_sin:>12} {total_ws:>13} {total_pff:>8}")
+print(f"\nWorking Set redujo fallos en {(1-total_ws/total_sin)*100:.1f}% vs sin control")
+print(f"PFF redujo fallos en {(1-total_pff/total_sin)*100:.1f}% vs sin control")
+
+
+# -------------------------------------------------------
+# Gráfica comparativa de los tres escenarios
+# -------------------------------------------------------
+fig, axes = plt.subplots(1, 3, figsize=(14, 5))
+fig.suptitle('Comparación: Thrashing vs Working Set vs PFF', fontsize=13, fontweight='bold')
+colores = ['#555555', '#777777', '#999999', '#BBBBBB']
+
+
+escenarios = [
+    ('Sin control (Thrashing)', resultados_sin_control),
+    ('Working Set',             resultados_ws),
+    ('PFF',                     resultados_pff),
+]
+
+
+for ax, (titulo, datos) in zip(axes, escenarios):
+    valores = [datos[p] for p in procs]
+    bars = ax.bar(procs, valores, color=colores, edgecolor='black', linewidth=0.8)
+    ax.set_title(titulo, fontweight='bold')
+    ax.set_xlabel('Proceso')
+    ax.set_ylabel('Fallos de página')
+    ax.set_ylim(0, max(resultados_sin_control.values()) * 1.25)
+    ax.grid(axis='y', alpha=0.3, linestyle='--')
+    for bar, val in zip(bars, valores):
+        ax.text(bar.get_x() + bar.get_width()/2, bar.get_height() + 0.5,
+                str(val), ha='center', va='bottom', fontsize=9, fontweight='bold')
+
+
+plt.tight_layout()
+plt.savefig('resultado_simulacion.png', dpi=150, bbox_inches='tight')
+plt.show()
